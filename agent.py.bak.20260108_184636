@@ -1,0 +1,345 @@
+import os
+import re
+import time
+from typing import Any, Dict, List, Optional, TypedDict
+
+import requests
+from dotenv import load_dotenv
+
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_openai import ChatOpenAI
+from langgraph.graph import END, StateGraph
+
+# Load env from local project directory (avoids find_dotenv AssertionError in some contexts)
+load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), ".env"), override=True)
+
+
+# ---------------------------
+# Helpers
+# ---------------------------
+def now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def last_human_text(messages: List[BaseMessage]) -> str:
+    for m in reversed(messages):
+        if isinstance(m, HumanMessage):
+            return str(m.content)
+    return ""
+
+
+def extract_amount(text: str) -> Optional[float]:
+    t = text.lower().replace(",", "")
+    # find something like $500 or 500
+    m = re.search(r"(?:\$\s*)?(\d+(?:\.\d+)?)", t)
+    return float(m.group(1)) if m else None
+
+
+def extract_risk(text: str) -> Optional[str]:
+    t = text.lower()
+    for r in ["low", "medium", "high"]:
+        if re.search(rf"\b{r}\b", t):
+            return r
+    return None
+
+
+def extract_horizon(text: str) -> Optional[str]:
+    t = text.lower()
+    # very simple: "6 months", "30 days", "1 year"
+    m = re.search(r"\b(\d+)\s*(day|days|week|weeks|month|months|year|years)\b", t)
+    if m:
+        return f"{m.group(1)} {m.group(2)}"
+    return None
+
+
+def make_llm() -> ChatOpenAI:
+    api_key = os.getenv("OPENAI_API_KEY", "")
+    base_url = os.getenv("LLM_BASE_URL", "").strip()
+    model = os.getenv("LLM_MODEL", "").strip()
+
+    if not api_key or not base_url or not model:
+        raise RuntimeError(
+            "Missing LLM env vars. Ensure OPENAI_API_KEY, LLM_BASE_URL, LLM_MODEL exist in .env"
+        )
+
+    # OpenRouter is OpenAI-compatible: base_url=https://openrouter.ai/api/v1
+    return ChatOpenAI(
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        temperature=0.4,
+        timeout=30,
+    )
+
+
+# ---------------------------
+# Data Sources
+# ---------------------------
+def http_get_json(url: str, params: Optional[dict] = None, headers: Optional[dict] = None, timeout: int = 25) -> dict:
+    r = requests.get(url, params=params or {}, headers=headers or {}, timeout=timeout)
+    return {"status": r.status_code, "text": r.text, "ok": r.ok, "json": (r.json() if r.ok else None)}
+
+
+def coingecko_markets(vs: str = "usd", per_page: int = 200) -> dict:
+    api_key = os.getenv("COINGECKO_API_KEY", "").strip()
+
+    # CoinGecko: if you use PRO key you must call pro-api.coingecko.com
+    base = "https://api.coingecko.com/api/v3"
+    headers: Dict[str, str] = {"Accept": "application/json"}
+    if api_key:
+        base = "https://pro-api.coingecko.com/api/v3"
+        headers["x-cg-pro-api-key"] = api_key
+
+    url = f"{base}/coins/markets"
+    params = {
+        "vs_currency": vs,
+        "order": "market_cap_desc",
+        "per_page": min(max(per_page, 1), 250),
+        "page": 1,
+        "sparkline": "false",
+        "price_change_percentage": "24h",
+    }
+
+    res = http_get_json(url, params=params, headers=headers, timeout=25)
+    if not res["ok"]:
+        raise RuntimeError(f"coingecko error {res['status']}: {res['text']}")
+    return {"source": "coingecko", "ts": now_iso(), "data": res["json"]}
+
+
+def defillama_fees() -> dict:
+    # public endpoint works without key
+    url = "https://api.llama.fi/overview/fees"
+    res = http_get_json(url, timeout=25)
+    if not res["ok"]:
+        raise RuntimeError(f"defillama error {res['status']}: {res['text']}")
+    return {"source": "defillama", "ts": now_iso(), "data": res["json"]}
+
+
+def birdeye_tokenlist(chain: str, limit: int = 50) -> dict:
+    api_key = os.getenv("BIRDEYE_API_KEY", "").strip()
+    if not api_key:
+        return {"source": f"birdeye:{chain}", "ts": now_iso(), "data": None}
+
+    url = "https://public-api.birdeye.so/defi/tokenlist"
+    headers = {"X-API-KEY": api_key, "Accept": "application/json"}
+    params = {
+        "sort_by": "v24hUSD",
+        "sort_type": "desc",
+        "offset": 0,
+        "limit": min(max(limit, 1), 100),
+        "chain": chain,
+    }
+
+    res = http_get_json(url, params=params, headers=headers, timeout=25)
+    if not res["ok"]:
+        # don't hard-fail the whole run if Birdeye has issues
+        return {"source": f"birdeye:{chain}", "ts": now_iso(), "data": None, "error": f"{res['status']}: {res['text']}"}
+    return {"source": f"birdeye:{chain}", "ts": now_iso(), "data": res["json"]}
+
+
+# ---------------------------
+# State
+# ---------------------------
+class AgentState(TypedDict, total=False):
+    messages: List[BaseMessage]
+    profile: Dict[str, Any]
+    market: Dict[str, Any]
+    basket: Dict[str, Any]
+
+
+# ---------------------------
+# Nodes
+# ---------------------------
+SYSTEM = """you are a crypto portfolio assistant.
+you must:
+- read the user message and respond to THAT message (not a static script)
+- if user asks for suggestions: propose a small basket with allocations based on risk + horizon + budget
+- if user asks "why did you choose": explain the last basket using the market data already fetched
+- do not output internal "data mode" logs
+- keep it practical: bullet points, short reasoning, and include 2-4 source links only when helpful
+safety:
+- no trade execution. no wallet access. not financial advice.
+"""
+
+
+def ensure_profile_defaults(state: AgentState) -> None:
+    if "profile" not in state or not isinstance(state["profile"], dict):
+        state["profile"] = {"amount": None, "risk": "medium", "horizon": "30 days"}
+    else:
+        state["profile"].setdefault("amount", None)
+        state["profile"].setdefault("risk", "medium")
+        state["profile"].setdefault("horizon", "30 days")
+
+
+def route(state: AgentState) -> AgentState:
+    ensure_profile_defaults(state)
+    text = last_human_text(state.get("messages", []))
+    t = text.lower()
+
+    # Update profile if user provided budget/risk/horizon in any message
+    amt = extract_amount(text)
+    if amt is not None:
+        state["profile"]["amount"] = amt
+    risk = extract_risk(text)
+    if risk:
+        state["profile"]["risk"] = risk
+    horizon = extract_horizon(text)
+    if horizon:
+        state["profile"]["horizon"] = horizon
+
+    # Decide what user wants
+    wants_why = any(k in t for k in ["why", "reason", "rationale", "explain"])
+    wants_reco = any(k in t for k in ["invest", "buy", "allocate", "portfolio", "basket", "best assets", "what can i invest"])
+
+    state["profile"]["_wants_why"] = bool(wants_why)
+    state["profile"]["_wants_reco"] = bool(wants_reco)
+    return state
+
+
+def maybe_fetch_data(state: AgentState) -> AgentState:
+    """
+    Fetch fresh data when we are about to recommend or explain.
+    """
+    ensure_profile_defaults(state)
+
+    # If user didn't ask for reco/why, we can still respond via LLM without calling APIs
+    if not state["profile"].get("_wants_reco") and not state["profile"].get("_wants_why"):
+        return state
+
+    market: Dict[str, Any] = {}
+    market["coingecko"] = coingecko_markets(per_page=200)
+    market["defillama"] = defillama_fees()
+    market["birdeye_sol"] = birdeye_tokenlist("solana", 50)
+    market["birdeye_eth"] = birdeye_tokenlist("ethereum", 50)
+    state["market"] = market
+    return state
+
+
+def llm_respond(state: AgentState) -> AgentState:
+    ensure_profile_defaults(state)
+    llm = make_llm()
+
+    text = last_human_text(state.get("messages", []))
+    profile = state["profile"]
+    amount = profile.get("amount")
+    risk = profile.get("risk", "medium")
+    horizon = profile.get("horizon", "30 days")
+
+    # If amount missing and user is asking for investing suggestions, ask once (properly)
+    if amount is None and profile.get("_wants_reco"):
+        state["messages"].append(
+            AIMessage(
+                content="what’s your budget? (example: `i have $500`) — optional: add risk + horizon like `i have $500, low risk, 6 months`"
+            )
+        )
+        return state
+
+    market = state.get("market", {})
+    last_basket = state.get("basket")
+
+    # Build compact market summary for LLM (avoid huge token dump)
+    cg = (market.get("coingecko") or {}).get("data") or []
+    top10 = []
+    for row in cg[:12]:
+        try:
+            top10.append(
+                {
+                    "symbol": row.get("symbol"),
+                    "name": row.get("name"),
+                    "mcap": row.get("market_cap"),
+                    "vol": row.get("total_volume"),
+                    "chg24h": row.get("price_change_percentage_24h"),
+                }
+            )
+        except Exception:
+            pass
+
+    llama = (market.get("defillama") or {}).get("data") or {}
+    # DefiLlama returns a list under some keys; keep it light:
+    llama_hint = {}
+    if isinstance(llama, dict):
+        for k in ["total24h", "total7d", "total30d"]:
+            if k in llama:
+                llama_hint[k] = llama.get(k)
+
+    # Decide behavior: recommend vs explain vs general chat
+    wants_why = bool(profile.get("_wants_why"))
+    wants_reco = bool(profile.get("_wants_reco"))
+
+    # If user asks "why" but we don't have a basket yet, treat it as recommendation request
+    if wants_why and not last_basket:
+        wants_reco = True
+        wants_why = False
+
+    # Prompt
+    sys = SystemMessage(content=SYSTEM)
+
+    if wants_reco:
+        user_prompt = f"""
+user said: {text}
+
+profile:
+- budget_usd: {amount}
+- risk: {risk}
+- horizon: {horizon}
+
+market snapshot (top coingecko by market cap):
+{top10}
+
+task:
+- propose a basket of 4 to 6 assets max.
+- avoid listing only stablecoins. include stables only if risk is low or horizon is short.
+- give allocations in USD that sum to budget.
+- provide 3-6 bullet reasons (not generic).
+- end with a short disclaimer line.
+output format:
+- basket (list)
+- reasons (bullets)
+- optional sources (2-4 links as plain text domains or short urls without markdown)
+"""
+        resp = llm.invoke([sys, HumanMessage(content=user_prompt)]).content
+
+        # store basket text so "why" later can reference it
+        state["basket"] = {"ts": now_iso(), "text": resp, "profile": {"amount": amount, "risk": risk, "horizon": horizon}}
+        state["messages"].append(AIMessage(content=resp))
+        return state
+
+    if wants_why and last_basket:
+        user_prompt = f"""
+user said: {text}
+
+here is the last basket you gave them:
+{last_basket.get("text")}
+
+market snapshot (top coingecko by market cap):
+{top10}
+
+task:
+- explain clearly why those assets fit the user's risk/horizon
+- if something in the basket is weak/duplicative, admit it and propose 1-2 swaps
+- keep it short and practical
+"""
+        resp = llm.invoke([sys, HumanMessage(content=user_prompt)]).content
+        state["messages"].append(AIMessage(content=resp))
+        return state
+
+    # general chat / greeting: respond normally, no budget loop
+    resp = llm.invoke([sys, HumanMessage(content=text)]).content
+    state["messages"].append(AIMessage(content=resp))
+    return state
+
+
+# ---------------------------
+# Graph
+# ---------------------------
+graph = StateGraph(AgentState)
+graph.add_node("route", route)
+graph.add_node("fetch", maybe_fetch_data)
+graph.add_node("respond", llm_respond)
+
+graph.set_entry_point("route")
+graph.add_edge("route", "fetch")
+graph.add_edge("fetch", "respond")
+graph.add_edge("respond", END)
+
+agent = graph.compile()

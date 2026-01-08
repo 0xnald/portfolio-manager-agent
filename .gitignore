@@ -1,0 +1,18 @@
+# virtualenv
+.venv/
+
+# env
+.env
+
+# python
+__pycache__/
+*.pyc
+
+# langgraph runtime
+.langgraph_api/
+
+# OS
+.DS_Store
+
+# logs
+*.log
