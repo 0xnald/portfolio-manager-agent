@@ -24,18 +24,19 @@ The agent understands **natural language instructions** and dynamically adjusts 
 ```bash
 git clone https://github.com/0xnald/portfolio-manager-agent.git
 cd portfolio-manager-agent
+```
 
 ### 2️⃣ Create & activate virtual environment
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-
+```
 ### 3️⃣ Install dependencies
 
 ```bash
 pip install -r requirements.txt
-
+```
 ### 4️⃣ Create .env
 
 ```bash
@@ -53,13 +54,13 @@ OPENROUTER_HTTP_REFERER=http://localhost
 COINGECKO_API_KEY=
 DEFILLAMA_API_KEY=
 EOF
-
+```
 
 ### 5️⃣ Run the LangGraph dev server
 
 ```bash
 langgraph dev
-
+```
 ## Data Sources
 
   - CoinGecko API — https://www.coingecko.com
